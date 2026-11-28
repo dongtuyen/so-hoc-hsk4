@@ -142,6 +142,7 @@ nav.nav a:hover{background:var(--paper-2)}
 .bkcode{width:100%;font:13px/1.45 ui-monospace,Menlo,Consolas,monospace;border:1px solid var(--line);background:var(--paper-2);color:var(--ink);padding:8px 10px;resize:vertical;word-break:break-all;margin:4px 0 10px}
 .bk label.btn{cursor:pointer}
 .bkconfirm{margin-top:14px}
+.bkerr{margin:12px 0 0;padding:10px 12px;border:1px solid var(--zhu);color:var(--zhu);font-size:14px;background:var(--paper)}
 /* ngữ pháp */
 .gtag{font-size:13.5px;color:var(--ink-2);background:var(--paper-2);border-left:2px solid var(--zhu);padding:6px 10px;margin:8px auto;max-width:40ch;text-align:left}
 .gtag b{color:var(--ink);font-weight:600}
@@ -2288,52 +2289,89 @@ function grList(el){
 }
 
 /* ===== Sao lưu: xuất / nhập tiến độ (chuyển giữa bản Claude, bản GitHub, máy khác) ===== */
-const BK_PREFIX="HSK4SOTAY1:";
-function bkEncode(){const j=JSON.stringify({...state,exportedAt:Date.now()});const by=new TextEncoder().encode(j);let s="";for(let i=0;i<by.length;i+=8192)s+=String.fromCharCode.apply(null,by.subarray(i,i+8192));return BK_PREFIX+btoa(s)}
-function bkDecode(txt){
-  txt=(txt||"").trim();if(!txt)throw new Error("empty");
+/* Mã v2 nén deflate cho ngắn (≈ 1/4 mã cũ), có ghi độ dài để biết mã bị cắt. Vẫn đọc được mã v1 cũ. */
+const BK_PREFIX="HSK4SOTAY2:";
+function b64(by){let s="";for(let i=0;i<by.length;i+=8192)s+=String.fromCharCode.apply(null,by.subarray(i,i+8192));return btoa(s)}
+function unb64(t){t=t.replace(/[^A-Za-z0-9+/=_-]/g,"").replace(/-/g,"+").replace(/_/g,"/").replace(/=+$/,"");while(t.length%4)t+="=";const bin=atob(t);return Uint8Array.from(bin,c=>c.charCodeAt(0))}
+async function pipeBytes(by,stream){const w=stream.writable.getWriter();w.write(by);w.close();return new Uint8Array(await new Response(stream.readable).arrayBuffer())}
+async function bkEncode(){
+  const by=new TextEncoder().encode(JSON.stringify({...state,exportedAt:Date.now()}));
+  if(typeof CompressionStream==="function"){try{const z=b64(await pipeBytes(by,new CompressionStream("deflate-raw")));return `${BK_PREFIX}${z.length}:${z}`}catch(e){}}
+  return "HSK4SOTAY1:"+b64(by);
+}
+class BkErr extends Error{constructor(code,info){super(code);this.code=code;this.info=info||{}}}
+async function bkDecode(txt){
+  txt=(txt||"").trim();if(!txt)throw new BkErr("empty");
   let o;
-  if(txt.startsWith("{"))o=JSON.parse(txt);
-  else{const raw=txt.startsWith(BK_PREFIX)?txt.slice(BK_PREFIX.length):txt;const bin=atob(raw.replace(/\s+/g,""));const by=Uint8Array.from(bin,c=>c.charCodeAt(0));o=JSON.parse(new TextDecoder().decode(by))}
-  if(!o||o.v!==1||typeof o.cards!=="object")throw new Error("bad");
+  if(txt.startsWith("{")){try{o=JSON.parse(txt)}catch(e){throw new BkErr("cut")}}
+  else{
+    const m=txt.match(/HSK4SOTAY([12]):([\s\S]*)/);
+    if(!m)throw new BkErr("noprefix");
+    let body=m[2],want=0;
+    if(m[1]==="2"){const mm=body.match(/^\s*(\d+)\s*:([\s\S]*)$/);if(mm){want=+mm[1];body=mm[2]}}
+    const clean=body.replace(/[^A-Za-z0-9+/=_-]/g,"");
+    if(want&&clean.length<want)throw new BkErr("cut",{got:clean.length,want});
+    try{
+      let by=unb64(clean.slice(0,want||clean.length));
+      if(m[1]==="2"){if(typeof DecompressionStream!=="function")throw new BkErr("old");by=await pipeBytes(by,new DecompressionStream("deflate-raw"))}
+      o=JSON.parse(new TextDecoder().decode(by));
+    }catch(e){if(e instanceof BkErr)throw e;throw new BkErr("cut",{got:clean.length,want})}
+  }
+  if(!o||o.v!==1||typeof o.cards!=="object")throw new BkErr("bad");
   return o;
 }
+function bkErrText(e){
+  const c=e&&e.code;
+  if(c==="empty")return "Ô nhập đang trống. Hãy dán mã vào trước.";
+  if(c==="noprefix")return "Không thấy mã sao lưu trong đoạn đã dán. Mã phải bắt đầu bằng HSK4SOTAY. Có thể bộ nhớ tạm chưa chép được mã: quay lại bản kia, bấm Sao chép mã lần nữa rồi dán lại.";
+  if(c==="cut")return `Mã bị thiếu${e.info.want?` (dán được ${e.info.got.toLocaleString("vi-VN")}/${e.info.want.toLocaleString("vi-VN")} ký tự)`:""}. Thường do ứng dụng nhắn tin cắt bớt tin nhắn dài. Hãy dán mã vào Ghi chú (Notes) thay vì Zalo, hoặc dùng cách tải file sao lưu.`;
+  if(c==="old")return "Trình duyệt này cũ quá, không giải nén được mã. Hãy cập nhật trình duyệt hoặc dùng Chrome/Safari mới.";
+  return "Đây không phải mã sao lưu của Sổ Học HSK 4.";
+}
 function bkSummary(o){const h=hydrate(JSON.parse(JSON.stringify(o)));const words=Object.keys(h.cards).length,days=Object.keys(h.sess).filter(d=>h.sess[d]).length,gr=Object.keys(h.gr||{}).length;return `${words} từ · ${gr} điểm ngữ pháp · ${days} tem${h.pet?` · bé ${h.pet.name}`:""}${o.exportedAt?` · sao lưu lúc ${new Date(o.exportedAt).toLocaleString("vi-VN")}`:""}`}
-let bkPending=null,bkMsg="";
-function viewBackup(){
+let bkPending=null,bkMsg="",bkCode="",bkDl=undefined;
+function bkFileName(){return `so-hoc-hsk4-${new Date().toISOString().slice(0,10)}.txt`}
+async function viewBackup(){
   const inClaude=!!(window.claude&&window.claude.use);
-  const code=bkEncode();
+  if(inClaude&&bkDl===undefined){bkDl=null;window.claude.use("downloads").then(d=>{bkDl=d;if(cur==="sao-luu")draw()}).catch(()=>{})}
+  const myCur=cur;
+  const code=await bkEncode();bkCode=code;
+  if(cur!==myCur)return;
+  const canFile=!inClaude||!!bkDl;
   const here=`${learnedCount()} từ · ${grLearned().length} điểm ngữ pháp · ${Object.keys(state.sess).filter(d=>state.sess[d]).length} tem${state.pet?` · bé ${state.pet.name}`:""}`;
   $("view").innerHTML=`<div class="stephead"><span class="zh">备份</span><h2>Sao lưu và chuyển tiến độ</h2></div>
    <p class="muted">Dùng khi chuyển sang bản trên GitHub, sang máy khác, hoặc để cất một bản phòng khi mất dữ liệu trình duyệt. Sổ ở đây hiện có: <b style="color:var(--ink)">${esc(here)}</b>.</p>
    <section class="bk">
      <h3><span class="step-n">一</span>Xuất tiến độ</h3>
-     <p class="small">Bấm Sao chép mã, rồi dán vào ghi chú, Zalo gửi chính mình, hoặc dán thẳng vào ô Nhập ở bản kia.${inClaude?"":" Hoặc tải về thành file."}</p>
+     <p class="small">Bấm Sao chép mã rồi dán thẳng vào ô Nhập ở bản kia. Nếu phải chuyển qua máy khác, nên dán vào <b>Ghi chú (Notes)</b> hoặc email gửi chính mình; Zalo, Messenger đôi khi cắt mất phần cuối của mã dài.${canFile?" Cách chắc chắn nhất là tải file sao lưu.":""}</p>
      <textarea class="bkcode" id="bkout" readonly rows="4" aria-label="Mã sao lưu">${esc(code)}</textarea>
-     <div class="row"><button class="btn zhu" id="bkcopy">Sao chép mã</button>${inClaude?"":`<button class="btn" id="bkfile">Tải file sao lưu</button>`}<span class="small muted" id="bkcopied" role="status"></span></div>
+     <p class="small muted" style="margin:-4px 0 10px">Mã dài ${code.length.toLocaleString("vi-VN")} ký tự.</p>
+     <div class="row"><button class="btn zhu" id="bkcopy">Sao chép mã</button>${canFile?`<button class="btn" id="bkfile">Tải file sao lưu</button>`:""}<span class="small muted" id="bkcopied" role="status"></span></div>
    </section>
    <section class="bk">
      <h3><span class="step-n">二</span>Nhập tiến độ</h3>
-     <p class="small">Dán mã sao lưu vào ô dưới, hoặc chọn file sao lưu.</p>
-     <textarea class="bkcode" id="bkin" rows="4" placeholder="Dán mã bắt đầu bằng ${BK_PREFIX}" aria-label="Dán mã sao lưu"></textarea>
-     <div class="row"><button class="btn" id="bkread">Đọc mã</button><label class="btn" for="bkf">Chọn file</label><input type="file" id="bkf" accept=".txt,.json,text/plain,application/json" hidden></div>
-     ${bkMsg?`<p class="small" style="color:var(--zhu);margin-top:10px">${esc(bkMsg)}</p>`:""}
-     ${bkPending?`<div class="frame bkconfirm"><p style="margin:0 0 6px"><b>Bản sao lưu:</b> ${esc(bkSummary(bkPending))}</p>
-       <p class="small muted">Thay thế: sổ ở đây trở thành đúng như bản sao lưu (nên chọn khi sổ ở đây còn trống). Gộp: giữ cả hai, mỗi từ lấy lần ôn mới hơn, tem cộng theo ngày.</p>
+     <p class="small">Dán mã sao lưu vào ô dưới rồi bấm Đọc mã, hoặc chọn file sao lưu.</p>
+     <textarea class="bkcode" id="bkin" rows="4" placeholder="Dán mã bắt đầu bằng HSK4SOTAY…" aria-label="Dán mã sao lưu"></textarea>
+     <div class="row"><button class="btn zhu" id="bkread">Đọc mã</button><label class="btn" for="bkf">Chọn file</label><input type="file" id="bkf" accept=".txt,.json,text/plain,application/json" hidden><span class="small muted" id="bklen" role="status"></span></div>
+     ${bkMsg?`<p class="bkerr" role="alert">${esc(bkMsg)}</p>`:""}
+     ${bkPending?`<div class="frame bkconfirm"><p style="margin:0 0 6px"><b>Đọc được bản sao lưu:</b> ${esc(bkSummary(bkPending))}</p>
+       <p class="small muted">Bấm một nút dưới đây để hoàn tất. Thay thế: sổ ở đây trở thành đúng như bản sao lưu (nên chọn khi sổ ở đây còn trống). Gộp: giữ cả hai, mỗi từ lấy lần ôn mới hơn, tem cộng theo ngày.</p>
        <div class="row"><button class="btn zhu" id="bkreplace">${learnedCount()?"Thay thế sổ ở đây":"Thay thế (sổ ở đây đang trống)"}</button><button class="btn" id="bkmerge">Gộp vào sổ ở đây</button><button class="link" id="bkcancel">Hủy</button></div></div>`:""}
    </section>`;
-  $("bkcopy").onclick=()=>{const ta=$("bkout");const ok=()=>{$("bkcopied").textContent="Đã sao chép."};
-    try{navigator.clipboard.writeText(code).then(ok,()=>{ta.focus();ta.select();$("bkcopied").textContent="Mã đã được chọn, bấm giữ để sao chép."})}catch(e){ta.focus();ta.select();$("bkcopied").textContent="Mã đã được chọn, bấm giữ để sao chép."}};
-  if($("bkfile"))$("bkfile").onclick=()=>{const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([code],{type:"text/plain"}));a.download=`so-hoc-hsk4-${new Date().toISOString().slice(0,10)}.txt`;document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},500)};
-  const take=txt=>{try{bkPending=bkDecode(txt);bkMsg=""}catch(e){bkPending=null;bkMsg="Mã không đọc được. Hãy dán đủ cả đoạn mã, bắt đầu bằng "+BK_PREFIX}draw()};
+  const sel=()=>{const ta=$("bkout");ta.focus();ta.setSelectionRange(0,ta.value.length);$("bkcopied").textContent="Mã đã được bôi đen toàn bộ, hãy bấm giữ và chọn Sao chép."};
+  $("bkcopy").onclick=()=>{try{navigator.clipboard.writeText(code).then(()=>{$("bkcopied").textContent=`Đã sao chép ${code.length.toLocaleString("vi-VN")} ký tự.`},sel)}catch(e){sel()}};
+  if($("bkfile"))$("bkfile").onclick=async()=>{
+    if(inClaude&&bkDl){try{await bkDl.save({filename:bkFileName(),data:code});$("bkcopied").textContent="Đã lưu file."}catch(e){$("bkcopied").textContent="Chưa lưu được file. Hãy dùng Sao chép mã."}return}
+    const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([code],{type:"text/plain"}));a.download=bkFileName();document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},500)};
+  $("bkin").oninput=e=>{const v=e.target.value.trim();$("bklen").textContent=v?`Đã dán ${v.length.toLocaleString("vi-VN")} ký tự`:""};
+  const take=async txt=>{try{bkPending=await bkDecode(txt);bkMsg=""}catch(e){bkPending=null;bkMsg=bkErrText(e)}draw();setTimeout(()=>{const t=document.querySelector(".bkconfirm,.bkerr");if(t)t.scrollIntoView({behavior:"smooth",block:"center"})},50)};
   $("bkread").onclick=()=>take($("bkin").value);
   $("bkf").onchange=e=>{const f=e.target.files[0];if(!f)return;const r=new FileReader();r.onload=()=>take(String(r.result));r.readAsText(f)};
   if($("bkcancel"))$("bkcancel").onclick=()=>{bkPending=null;draw()};
-  const done=msg=>{bkPending=null;S=null;freeRev=null;gRev=null;saveLocal();state.updatedAt=Date.now();commit();flashToast(msg);location.hash="hom-nay";draw()};
-  if($("bkreplace"))$("bkreplace").onclick=()=>{const o={...bkPending};delete o.exportedAt;state=hydrate(o);done("Đã thay sổ bằng bản sao lưu.")};
+  const done=msg=>{bkPending=null;bkMsg="";S=null;freeRev=null;gRev=null;state.updatedAt=Date.now();commit();flashToast(msg);location.hash="hom-nay";cur="hom-nay";draw()};
+  if($("bkreplace"))$("bkreplace").onclick=()=>{const o={...bkPending};delete o.exportedAt;state=hydrate(o);done("Đã chuyển tiến độ sang sổ này.")};
   if($("bkmerge"))$("bkmerge").onclick=()=>{const o={...bkPending};delete o.exportedAt;state=mergeState(state,o);done("Đã gộp bản sao lưu vào sổ.")};
 }
-
 /* ===== Các trang khác ===== */
 let freeRev=null,freeMode="mix",freeTr=null,trMode="xep",vfilter="",vopen=null;
 function viewReview(){
